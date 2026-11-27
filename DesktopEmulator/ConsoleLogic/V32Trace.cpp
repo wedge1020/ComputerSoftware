@@ -42,6 +42,7 @@ namespace V32
     static const uint8_t FrameCPUError = 2;     // the CPU raised a hardware error
     static const uint8_t FrameHeld = 8;         // the cartridge was stopped in a trap routine
     static const uint8_t FrameCatchUp = 4;      // run as the 2nd or later frame of a catch-up burst
+    static const uint8_t FrameEnded = 16;       // the frame has ended: EndFrame has filled in its record (spec 2.3: its inputclock sample)
 
     // gamepad bits in the per frame record, and the names that the
     // V32_INPUT syntax of v32sim uses for them (Y has no name there)
@@ -160,6 +161,8 @@ namespace V32
         ResumeOffset = 0;
         HaveHash = false;
         ExpectedHash = 0;
+        HaveClock = false;
+        ClockAddress = 0;
         memset( RingFrom, 0, sizeof(RingFrom) );
         memset( RingTo, 0, sizeof(RingTo) );
         LabelsFromFile = false;
@@ -204,6 +207,8 @@ namespace V32
         ResumeOffset = 0;
         HaveHash = false;
         ExpectedHash = 0;
+        HaveClock = false;
+        ClockAddress = 0;
 
         HavePrevious = false;
         RingCount = 0;
@@ -432,6 +437,8 @@ namespace V32
         Record.Pad = 0;
         Record.Flags = 0;
         Record.GPULoad = 0;
+        Record.GPUPercent = 0.0f;
+        Record.Clock = 0;
         Record.HostUs = 0;
         Record.Quads = 0;
         Record.Flushes = 0;
@@ -470,6 +477,13 @@ namespace V32
 
         float GPULoad = Console->LastGPULoads[ 0 ];
         Record.GPULoad = (uint8_t)max( 0.0f, min( 255.0f, GPULoad ) );
+        Record.GPUPercent = max( 0.0f, min( 255.0f, GPULoad ) );        // spec 2.3: the same load with its decimals, for the load: line
+
+        // spec 2.3 `inputclock`: the guest's own frame clock at the end of this cart frame
+        if( HaveClock )
+          Record.Clock = (uint32_t)((ClockAddress < Console->RAM.Memory.size())? Console->RAM.Memory[ ClockAddress ].AsBinary : 0);
+
+        Record.Flags |= FrameEnded;
         Record.Quads = (uint16_t)min< uint32_t >( 65535, Console->GPU.StatQuads );
         Record.Flushes = (uint16_t)min< uint32_t >( 65535, Console->GPU.StatFlushes + (Console->GPU.StatPending > 0? 1 : 0) );
 
@@ -820,6 +834,18 @@ namespace V32
             {
                 WatchSpec S; S.IsTrap = false; S.Name = Name; S.Label = Text; WatchSpecs.push_back( S );
             }
+            else if( Key == "inputclock" && !HaveClock )
+            {
+                // inputclock ADDR (spec 2.3): hex RAM word address of the guest's frame clock; the first line counts
+                char* End = nullptr;
+                unsigned long Value = strtoul( Text, &End, 16 );
+
+                if( End != Text && *End == 0 )
+                {
+                    HaveClock = true;
+                    ClockAddress = (uint32_t)Value;
+                }
+            }
             else if( Key == "resume" )   { HaveResume = true; ResumeLabel = Text; }
             else if( Key == "fnv1a" )    { HaveHash = true; ExpectedHash = (uint32_t)strtoul( Text, 0, 16 ); }
             else if( Key == "block" )
@@ -900,6 +926,7 @@ namespace V32
             WatchSpecs.clear();
             HaveResume = false;
             HaveMeta = false;
+            HaveClock = false;
             SeriesList.clear();
             KindNames.clear();
             Captures.clear();
@@ -1006,7 +1033,8 @@ namespace V32
         for( size_t n = 0; n < Hits.size(); n++ )
         {
             const Hit& H = Hits[ n ];
-            Out += Format( "%s n=%d cartframe=%d count=%u arch=%s", H.IsEvent? "EVENT" : "TRAP", (int)n + 1, H.CartFrame, (unsigned)H.Count, Arch.c_str() );
+            Out += Format( "%s n=%d cartframe=%d%s count=%u arch=%s", H.IsEvent? "EVENT" : "TRAP", (int)n + 1, H.CartFrame,
+                           ClockText( H.CartFrame ).c_str(), (unsigned)H.Count, Arch.c_str() );
 
             if( H.IsEvent )
               Out += " name=" + H.Name;
@@ -1449,6 +1477,200 @@ namespace V32
 
     // -----------------------------------------------------------------------------
 
+    // spec 2.3: the guest clock of a cart frame: the sample taken at the end of the frame; for a frame that has not ended
+    // (a hit written while it runs) the clock's value now.  False when the meta has no `inputclock` or the frame is not known
+    bool V32Trace::ClockOf( int32_t CartFrame, uint32_t& Value ) const
+    {
+        if( !HaveClock || CartFrame < 0 || CartFrame0 < 0 || !Console )
+          return false;
+
+        size_t Index = (size_t)CartFrame0 + (size_t)CartFrame;
+
+        if( Index < Frames.size() && (Frames[ Index ].Flags & FrameEnded) )
+          Value = Frames[ Index ].Clock;
+        else
+          Value = (uint32_t)((ClockAddress < Console->RAM.Memory.size())? Console->RAM.Memory[ ClockAddress ].AsBinary : 0);
+
+        return true;
+    }
+
+    // -----------------------------------------------------------------------------
+
+    // " clock=V" for the lines of the report and of traps.txt; "" without `inputclock`
+    string V32Trace::ClockText( int32_t CartFrame ) const
+    {
+        uint32_t Value = 0;
+
+        if( !ClockOf( CartFrame, Value ) )
+          return "";
+
+        return Format( " clock=%u", (unsigned)Value );
+    }
+
+    // -----------------------------------------------------------------------------
+
+    // spec 2.3: the guest clock went backwards at this cart frame (a guest reset or restart): a new segment begins here
+    bool V32Trace::ClockResetAt( int32_t CartFrame ) const
+    {
+        if( !HaveClock || CartFrame <= 0 || CartFrame0 < 0 )
+          return false;
+
+        size_t Index = (size_t)CartFrame0 + (size_t)CartFrame;
+
+        return Index < Frames.size() && (Frames[ Index ].Flags & FrameEnded) && Frames[ Index ].Clock < Frames[ Index - 1 ].Clock;
+    }
+
+    // -----------------------------------------------------------------------------
+
+    // spec 2.3: the gamepad 1 history of cart frames 0..CartFrames-1 as a script keyed by the guest clock sampled at the end of each
+    // cart frame: BUTTON[+BUTTON]@FROM-TO,... with the clock of the first and of the last frame the button was held.  Runs of one
+    // button are cut where the clock goes backwards (the segments are written in order, each reset noted in Resets) and merged when they
+    // overlap or touch in clock values (the guest cannot tell them apart).  Only frames that have ended count
+    string V32Trace::BuildInputClock( int32_t CartFrames, string& Resets ) const
+    {
+        struct ClockRun { int32_t Segment; uint32_t From, To; int Button; };
+        vector< ClockRun > Runs;
+
+        Resets = "";
+
+        if( !HaveClock || CartFrame0 < 0 )
+          return "";
+
+        int32_t Count = CartFrames;
+
+        while( Count > 0 && !(Frames[ CartFrame0 + Count - 1 ].Flags & FrameEnded) )
+          Count--;
+
+        for( int32_t Frame = 1; Frame < Count; Frame++ )
+          if( ClockResetAt( Frame ) )
+            Resets += Format( "# inputclock reset at cart frame %d\n", Frame );
+
+        for( int Button = 0; Button < ButtonCount; Button++ )
+        {
+            if( !ButtonNames[ Button ] )
+              continue;
+
+            int32_t Start = -1, Segment = 0;
+            int Last = -1;                                  // index in Runs of this button's latest run
+
+            for( int32_t Frame = 0; Frame <= Count; Frame++ )
+            {
+                bool Held = (Frame < Count) && (Frames[ CartFrame0 + Frame ].Pad & (1 << Button));
+                bool Cut = (Frame < Count) && ClockResetAt( Frame );
+
+                if( (Cut || !Held) && Start >= 0 )          // the run [Start, Frame - 1] ends here
+                {
+                    uint32_t A = Frames[ CartFrame0 + Start ].Clock;
+                    uint32_t B = Frames[ CartFrame0 + Frame - 1 ].Clock;
+
+                    if( Last >= 0 && Runs[ Last ].Segment == Segment && (uint64_t)A <= (uint64_t)Runs[ Last ].To + 1 )
+                    {
+                        if( B > Runs[ Last ].To )
+                          Runs[ Last ].To = B;
+                    }
+                    else
+                    {
+                        ClockRun NewRun;
+                        NewRun.Segment = Segment;
+                        NewRun.From = A;
+                        NewRun.To = B;
+                        NewRun.Button = Button;
+                        Runs.push_back( NewRun );
+                        Last = (int)Runs.size() - 1;
+                    }
+
+                    Start = -1;
+                }
+
+                if( Cut )
+                  Segment++;
+
+                if( Held && Start < 0 )
+                  Start = Frame;
+            }
+        }
+
+        sort
+        (
+            Runs.begin(), Runs.end(),
+            []( const ClockRun& A, const ClockRun& B )
+            {
+                if( A.Segment != B.Segment ) return A.Segment < B.Segment;
+                if( A.From != B.From ) return A.From < B.From;
+                if( A.To != B.To ) return A.To < B.To;
+                return A.Button < B.Button;
+            }
+        );
+
+        // buttons that share both ends are one group: A+B@FROM-TO
+        string Script;
+
+        for( size_t i = 0; i < Runs.size(); )
+        {
+            size_t j = i + 1;
+
+            while( j < Runs.size() && Runs[ j ].Segment == Runs[ i ].Segment && Runs[ j ].From == Runs[ i ].From && Runs[ j ].To == Runs[ i ].To )
+              j++;
+
+            if( !Script.empty() )
+              Script += ",";
+
+            for( size_t k = i; k < j; k++ )
+              Script += Format( "%s%s", (k > i)? "+" : "", ButtonNames[ Runs[ k ].Button ] );
+
+            Script += Format( "@%u-%u", (unsigned)Runs[ i ].From, (unsigned)Runs[ i ].To );
+            i = j;
+        }
+
+        return Script;
+    }
+
+    // -----------------------------------------------------------------------------
+
+    // spec 2.3: load over the non-trap frames FirstFrame..LastFrame: cpu% = cycles used / 250000 * 100 (a frame at the cap is 100),
+    // gpu% = the per-frame GPU load of [perf], with decimals; "load: cpu% min A avg B max C, gpu% min D avg E max F".
+    // Nothing when no frame counts
+    string V32Trace::SummarizeLoad( int32_t FirstFrame, int32_t LastFrame, const char* Indent ) const
+    {
+        if( CartFrame0 < 0 || LastFrame < FirstFrame )
+          return "";
+
+        double CPUMin = 0, CPUMax = 0, CPUSum = 0, GPUMin = 0, GPUMax = 0, GPUSum = 0;
+        int32_t Count = 0;
+
+        for( int32_t i = FirstFrame; i <= LastFrame; i++ )
+        {
+            size_t Index = (size_t)CartFrame0 + (size_t)i;
+
+            if( Index >= Frames.size() )
+              break;
+
+            const FrameRecord& R = Frames[ Index ];
+
+            if( (R.Flags & FrameHeld) || !(R.Flags & FrameEnded) )
+              continue;
+
+            double C = 100.0 * (double)R.Cycles / (double)Constants::CyclesPerFrame;
+            double G = (double)R.GPUPercent;
+
+            if( Count == 0 || C < CPUMin ) CPUMin = C;
+            if( Count == 0 || C > CPUMax ) CPUMax = C;
+            if( Count == 0 || G < GPUMin ) GPUMin = G;
+            if( Count == 0 || G > GPUMax ) GPUMax = G;
+            CPUSum += C;
+            GPUSum += G;
+            Count++;
+        }
+
+        if( Count == 0 )
+          return "";
+
+        return Format( "%sload: cpu%% min %.1f avg %.1f max %.1f, gpu%% min %.1f avg %.1f max %.1f\n", Indent,
+                       CPUMin, CPUSum / Count, CPUMax, GPUMin, GPUSum / Count, GPUMax );
+    }
+
+    // -----------------------------------------------------------------------------
+
     string V32Trace::BuildBlockList() const
     {
         vector< uint64_t > ByLabel;
@@ -1508,15 +1730,15 @@ namespace V32
           Out += "none\n";
 
         for( const Event& E: Events )
-          Out += Format( "frame %d: %s\n", E.CartFrame, E.Text.c_str() );
+          Out += Format( "frame %d: %s%s\n", E.CartFrame, E.Text.c_str(), ClockText( E.CartFrame ).c_str() );
 
         for( size_t n = 0; n < Hits.size(); n++ )
         {
             const Hit& H = Hits[ n ];
 
-            Out += Format( "%s #%d at frame %d: %s arch=%s, seen %u time%s%s%s\n", H.IsEvent? "EVENT" : "TRAP", (int)n + 1, H.CartFrame,
+            Out += Format( "%s #%d at frame %d: %s arch=%s, seen %u time%s%s%s%s\n", H.IsEvent? "EVENT" : "TRAP", (int)n + 1, H.CartFrame,
                            H.Name.c_str(), Arch.c_str(), (unsigned)H.Count, H.Count == 1? "" : "s",
-                           H.Kind.empty()? "" : ", kind ", H.Kind.c_str() );
+                           H.Kind.empty()? "" : ", kind ", H.Kind.c_str(), ClockText( H.CartFrame ).c_str() );
 
             for( size_t k = 0; k < Captures.size(); k++ )
             {
@@ -1579,6 +1801,19 @@ namespace V32
         }
         Out += "V32_INPUT=" + InputScript + "\n";
 
+        // spec 2.3: the same buttons keyed by the guest's frame clock, for a profiler that runs in guest frames
+        if( HaveClock )
+        {
+            string Resets;
+            string ClockScript = BuildInputClock( CartFrames, Resets );
+
+            Out += Format( "# inputclock %X: the same buttons keyed by the guest clock (RAM word %X sampled at the end of every cart frame), not by cart frames.\n",
+                           (unsigned)ClockAddress, (unsigned)ClockAddress );
+            Out += "# inputclock: for a profiler that runs in guest frames (the console drops frames, the guest does not); add the guest's input delay.\n";
+            Out += Resets;
+            Out += "V32_INPUT_CLOCK=" + ClockScript + "\n";
+        }
+
         // performance
         Out += "\n[perf]\n";
         
@@ -1614,6 +1849,7 @@ namespace V32
                            (unsigned long long)(Sum / Valid), (unsigned)Max, (unsigned)OverBudget, Valid, Budget );
             Out += Format( "frames where the cartridge missed its WAIT (dropped frames): %u; frames with a CPU error: %u; average GPU load %llu%%\n",
                            (unsigned)Overran, (unsigned)Errors, (unsigned long long)(GPUSum / Valid) );
+            Out += SummarizeLoad( 0, PerfFrames - 1, "" );      // spec 2.3
 
             // runs of dropped frames
             string Runs;
@@ -1728,12 +1964,13 @@ namespace V32
                   Segment[ i ] = (Now[ i ] >= Previous[ i ])? Now[ i ] - Previous[ i ] : 0;
 
                 if( m < Markers.size() )
-                  Out += Format( "marker %u at frame %d%s%s\n", (unsigned)(m + 1), Markers[ m ].CartFrame,
-                                 Markers[ m ].Note.empty()? "" : ": ", Markers[ m ].Note.c_str() );
+                  Out += Format( "marker %u at frame %d%s%s%s\n", (unsigned)(m + 1), Markers[ m ].CartFrame,
+                                 Markers[ m ].Note.empty()? "" : ": ", Markers[ m ].Note.c_str(), ClockText( Markers[ m ].CartFrame ).c_str() );
 
                 Out += Format( "segment %u: ", (unsigned)(m + 1) );
                 AppendProfile( Out, Segment, PreviousFrame, NowFrame, 12 );
                 Out += "  host " + SummarizeHost( PreviousFrame, NowFrame );
+                Out += SummarizeLoad( PreviousFrame, NowFrame, "  " );        // spec 2.3
 
                 { string SeriesText = SummarizeSeries( PreviousFrame, NowFrame );
                   size_t Pos = 0;

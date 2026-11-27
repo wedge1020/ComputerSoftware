@@ -87,6 +87,8 @@ namespace V32
                 uint16_t Pad;
                 uint8_t  Flags;
                 uint8_t  GPULoad;
+                float    GPUPercent;    // spec 2.3: the GPU load with its decimals (GPULoad is that, truncated)
+                uint32_t Clock;         // spec 2.3: the inputclock word at the end of the frame (valid when Flags has FrameEnded)
                 uint32_t HostUs;        // wall time of the frame in the emulator (0 when not measured, e.g. headless)
                 uint16_t Quads;         // quads the GPU was asked to draw
                 uint16_t Flushes;       // batches the video queue had to send (see V32GPU::StatChange)
@@ -183,6 +185,8 @@ namespace V32
             uint32_t ResumeOffset;                  // where the cartridge restarts after a trap (word offset)
             bool HaveHash;
             uint32_t ExpectedHash;
+            bool HaveClock;                         // spec 2.3: the meta has `inputclock ADDR`
+            uint32_t ClockAddress;                  // RAM word address of the guest's own frame clock
 
             // what the translator says about itself (<cart>.v32trace.meta or v32trace.meta, see the V32TRACE SPEC).
             // Without that file the recorder still reports cycles, host cost and hot spots, but knows no guest.
@@ -191,6 +195,7 @@ namespace V32
             //   block FORMAT          sscanf format of a block label with two hex fields (bank, address), e.g. _b%x_%x
             //   continue PREFIX       labels with this prefix + a digit belong to the block before them
             //   capture NAME ADDR N   N RAM words at hex word address ADDR, copied when the trap is entered
+            //   inputclock ADDR       (spec 2.3) RAM word ADDR is the guest's own frame clock: sampled at the end of every cart frame
             struct Capture
             {
                 std::string Name;
@@ -322,6 +327,11 @@ namespace V32
                                 int32_t FirstFrame, int32_t LastFrame, int TopCount ) const;
             std::string BuildInputScript( int32_t& CartFrames ) const;
             std::string BuildInputRange( int32_t From, int32_t To ) const;
+            std::string BuildInputClock( int32_t CartFrames, std::string& Resets ) const;
+            bool ClockOf( int32_t CartFrame, uint32_t& Value ) const;
+            std::string ClockText( int32_t CartFrame ) const;
+            bool ClockResetAt( int32_t CartFrame ) const;
+            std::string SummarizeLoad( int32_t FirstFrame, int32_t LastFrame, const char* Indent ) const;
             std::string BuildReport( const char* Reason ) const;
             std::string BuildBlockList() const;
             void WriteReport( const char* Reason );
