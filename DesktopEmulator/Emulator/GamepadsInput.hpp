@@ -205,6 +205,14 @@ namespace V32Kbd
     // converts a Unicode character to a character of the BIOS font
     // (0 if the font does not have it)
     int GetBiosCharacter( uint32_t Unicode );
+    
+    // keys are reported as the US layout keys they stand for, so that
+    // whatever layout the host has is told apart from them: the character
+    // that a key code types on a US layout with the given shift and caps
+    // lock state, and the key code that types a given ASCII character
+    // there when no shift is held (UsKeyOf returns 0 for none)
+    int UsSymbol( int KeyCode, bool Shift, bool Caps );
+    int UsKeyOf( int Character );
 }
 
 // a single key event waiting to be reported
@@ -361,8 +369,20 @@ class GamepadsInput
         bool V32KbdHasPendingKey;
         V32KbdEvent V32KbdPendingKey;
         int V32KbdPendingScancode;
+        bool V32KbdPendingShift;
+        bool V32KbdPendingCaps;
         std::set< int > V32KbdReplacedKeys;
         bool V32KbdKeyRepeated;
+        
+        // v32kbd: the key that is held reports a different key than the one
+        // it is on (a key of the host layout that is elsewhere on a US
+        // layout), so its release must report that one too; whether the
+        // text of the last key press is to be ignored (shortcuts) and
+        // whether that text has taken the place of the key (so that more
+        // text arriving after it is the same key press typing it)
+        std::map< int, int > V32KbdKeysAs;
+        bool V32KbdIgnoreText;
+        bool V32KbdKeyHadText;
         
         // v32mouse device: whether the host mouse is captured by it,
         // host mouse motion not yet sent (in host motion units), and
@@ -401,6 +421,7 @@ class GamepadsInput
         void QueueV32KbdEvents( const V32KbdEvent* Events, int Count );
         void QueueV32KbdCharacter( int Character );
         void FlushV32KbdPendingKey();
+        void DiscardV32KbdPendingKey();
         void ClearV32KbdInput();
         void ProcessV32MouseMotion( SDL_Event Event );
         void ProcessV32MouseButton( SDL_Event Event );

@@ -403,6 +403,47 @@ int V32Kbd::GetBiosCharacter( uint32_t Unicode )
 
 // -----------------------------------------------------------------------------
 
+// characters of a US layout keyboard that have a shifted version, in the same order
+static const char UsShifted[]   = "!@#$%^&*()_+{}|:\"<>?~";
+static const char UsUnshifted[] = "1234567890-=[]\\;',./`";
+
+int V32Kbd::UsSymbol( int KeyCode, bool Shift, bool Caps )
+{
+    // caps lock inverts the effect of shift, for letters only
+    if( KeyCode >= 'a' && KeyCode <= 'z' )
+      return (Shift != Caps)? KeyCode - 32 : KeyCode;
+    
+    if( Shift )
+      for( int i = 0; UsUnshifted[ i ] != 0; i++ )
+        if( KeyCode == (unsigned char)UsUnshifted[ i ] )
+          return (unsigned char)UsShifted[ i ];
+    
+    return KeyCode;
+}
+
+// -----------------------------------------------------------------------------
+
+int V32Kbd::UsKeyOf( int Character )
+{
+    if( Character >= 'A' && Character <= 'Z' )
+      return Character + 32;
+    
+    for( int i = 0; UsShifted[ i ] != 0; i++ )
+      if( Character == (unsigned char)UsShifted[ i ] )
+        return (unsigned char)UsUnshifted[ i ];
+    
+    if( (Character >= 'a' && Character <= 'z') || (Character >= '0' && Character <= '9') || Character == ' ' )
+      return Character;
+    
+    for( int i = 0; UsUnshifted[ i ] != 0; i++ )
+      if( Character == (unsigned char)UsUnshifted[ i ] )
+        return Character;
+    
+    return 0;
+}
+
+// -----------------------------------------------------------------------------
+
 // reads the next character from an UTF-8 string (invalid bytes are skipped)
 static uint32_t NextUTF8Character( const char*& Text )
 {
@@ -747,8 +788,8 @@ void GamepadsInput::UpdateV32Kbd()
         return;
     }
     
-    // a key press still waiting for its text is a plain key press
-    FlushV32KbdPendingKey();
+    // (a key press waiting for the text it types stays waiting: the
+    // host may send it later than the key, and it must not be guessed)
     
     // with no new events, controls just keep their state
     if( V32KbdQueue.empty() )
@@ -782,6 +823,9 @@ void GamepadsInput::ClearV32KbdInput()
     V32KbdPendingScancode = 0;
     V32KbdReplacedKeys.clear();
     V32KbdKeyRepeated = false;
+    V32KbdKeysAs.clear();
+    V32KbdIgnoreText = false;
+    V32KbdKeyHadText = false;
 }
 
 // -----------------------------------------------------------------------------
@@ -840,6 +884,19 @@ void GamepadsInput::FlushV32KbdPendingKey()
 
 // -----------------------------------------------------------------------------
 
+// forgets the key press that was waiting for the text it types (and
+// its release will not be reported either)
+void GamepadsInput::DiscardV32KbdPendingKey()
+{
+    if( !V32KbdHasPendingKey )
+      return;
+    
+    V32KbdHasPendingKey = false;
+    V32KbdReplacedKeys.insert( V32KbdPendingScancode );
+}
+
+// -----------------------------------------------------------------------------
+
 void GamepadsInput::ProcessV32KbdKey( SDL_Event Event )
 {
     bool Pressed = (Event.type == SDL_KEYDOWN);
@@ -852,24 +909,49 @@ void GamepadsInput::ProcessV32KbdKey( SDL_Event Event )
         return;
     }
     
-    // any other key event settles the press that was waiting for text
-    FlushV32KbdPendingKey();
+    // the text that comes after a key press is never after its release
+    if( !Pressed )
+    {
+        V32KbdIgnoreText = false;
+        V32KbdKeyHadText = false;
+    }
     
-    // keys with no assigned code are not reported
+    // a key press that is still waiting for text when any other key event
+    // comes did not type anything: that is a dead key (an accent that
+    // waits for the letter that goes under it, which will bring the
+    // text), or a key with nothing in the host layout. Nothing to report
+    DiscardV32KbdPendingKey();
+    
+    // keys with no assigned code are not reported. The exception is the
+    // extra key of ISO keyboards: it has no code, but it can type
+    // something, and then that is reported as the key (or character) it is
     int KeyCode = V32Kbd::GetKeyCode( Event.key.keysym.scancode );
+    bool IsLayoutKey = (KeyCode == V32Kbd::Key_None && Scancode == SDL_SCANCODE_NONUSBACKSLASH);
     
-    if( KeyCode == V32Kbd::Key_None )
+    if( KeyCode == V32Kbd::Key_None && !IsLayoutKey )
       return;
     
     V32KbdEvent KeyEvent;
-    KeyEvent.KeyCode = KeyCode;
+    KeyEvent.KeyCode = IsLayoutKey? 0 : KeyCode;
     KeyEvent.Pressed = Pressed;
     KeyEvent.Continued = false;
     
     if( !Pressed )
     {
-        // a key whose press was replaced by a character has no release
-        if( V32KbdReplacedKeys.erase( Scancode ) > 0 )
+        // a key that was reported as another key releases that one
+        std::map< int, int >::iterator KeyAs = V32KbdKeysAs.find( Scancode );
+        
+        if( KeyAs != V32KbdKeysAs.end() )
+        {
+            KeyEvent.KeyCode = KeyAs->second;
+            V32KbdKeysAs.erase( KeyAs );
+            QueueV32KbdEvents( &KeyEvent, 1 );
+            return;
+        }
+        
+        // a key whose press was replaced by a character has no release,
+        // and neither has the key with no code of its own
+        if( V32KbdReplacedKeys.erase( Scancode ) > 0 || IsLayoutKey )
           return;
         
         QueueV32KbdEvents( &KeyEvent, 1 );
@@ -877,16 +959,43 @@ void GamepadsInput::ProcessV32KbdKey( SDL_Event Event )
     }
     
     V32KbdKeyRepeated = false;
+    V32KbdKeyHadText = false;
     V32KbdReplacedKeys.erase( Scancode );
+    V32KbdKeysAs.erase( Scancode );
+    
+    // shortcuts (Control, left Alt, the GUI key held) want the keys as
+    // they are, by position. The right Alt is AltGr, to type characters;
+    // as on Windows it comes with a Control that isn't a shortcut. On Mac
+    // both Option keys type characters
+    uint16_t Modifiers = Event.key.keysym.mod;
+    bool AltGr = (Modifiers & KMOD_RALT) != 0;
+    bool Shortcut = (Modifiers & KMOD_GUI) || ((Modifiers & KMOD_CTRL) && !AltGr);
+    
+#ifndef __APPLE__
+    if( Modifiers & KMOD_LALT )
+      Shortcut = true;
+#endif
+    
+    V32KbdIgnoreText = Shortcut;
+    
+    if( Shortcut )
+    {
+        QueueV32KbdEvents( &KeyEvent, 1 );
+        return;
+    }
     
     // keys that type an ASCII character may type something else in the
-    // layout of the host (like an accented letter), which is not known
-    // until the text comes just after: wait for it
-    if( KeyCode >= 32 && KeyCode <= 126 )
+    // layout of the host (like an accented letter, or a character that
+    // is at another place in a US keyboard), which is not known until
+    // the text comes just after: wait for it
+    if( IsLayoutKey || (KeyCode >= 32 && KeyCode <= 126) )
     {
+        // (the key with no code has none to report if it types nothing)
         V32KbdHasPendingKey = true;
         V32KbdPendingKey = KeyEvent;
         V32KbdPendingScancode = Scancode;
+        V32KbdPendingShift = (Modifiers & KMOD_SHIFT) != 0;
+        V32KbdPendingCaps = (Modifiers & KMOD_CAPS) != 0;
         return;
     }
     
@@ -897,9 +1006,8 @@ void GamepadsInput::ProcessV32KbdKey( SDL_Event Event )
 
 void GamepadsInput::ProcessV32KbdText( SDL_Event Event )
 {
-    // find the characters of the BIOS font that this text has. ASCII
-    // is not among them: keys already report it
-    int Extended[ 32 ];
+    // find the characters of the BIOS font that this text has
+    int Characters[ 32 ];
     int Count = 0;
     
     const char* Text = Event.text.text;
@@ -911,33 +1019,65 @@ void GamepadsInput::ProcessV32KbdText( SDL_Event Event )
         if( Unicode == 0 )
           break;
         
+        // those that are not in the font can't be typed
         int Character = V32Kbd::GetBiosCharacter( Unicode );
         
-        if( Character >= 128 || (Character > 0 && Character < 32) )
-          Extended[ Count++ ] = Character;
+        if( Character > 0 )
+          Characters[ Count++ ] = Character;
     }
     
-    // text of the key that is waiting: a single extended character takes
-    // the place of the key, and anything else leaves the key as it is
+    // text of the key that is waiting
     if( V32KbdHasPendingKey )
     {
-        if( Count == 1 )
+        // shortcuts are never waiting, so what the host types here is
+        // taken as the layout: if it is the same character the key types
+        // on a US layout, or one that another US key types with the shift
+        // state now, the key is reported (so that anything that reads keys
+        // will see the key for that character in any layout). Else the
+        // character itself is reported
+        if( Count == 1 && Characters[ 0 ] >= 32 && Characters[ 0 ] <= 126 )
         {
-            V32KbdHasPendingKey = false;
-            V32KbdReplacedKeys.insert( V32KbdPendingScancode );
-            QueueV32KbdCharacter( Extended[ 0 ] );
-            return;
+            int Character = Characters[ 0 ];
+            int KeyCode = V32Kbd::UsKeyOf( Character );
+            
+            if( V32Kbd::UsSymbol( V32KbdPendingKey.KeyCode, V32KbdPendingShift, V32KbdPendingCaps ) == Character )
+            {
+                FlushV32KbdPendingKey();
+                return;
+            }
+            
+            if( KeyCode != 0 && V32Kbd::UsSymbol( KeyCode, V32KbdPendingShift, V32KbdPendingCaps ) == Character )
+            {
+                V32KbdPendingKey.KeyCode = KeyCode;
+                V32KbdKeysAs[ V32KbdPendingScancode ] = KeyCode;
+                V32KbdKeyHadText = true;
+                FlushV32KbdPendingKey();
+                return;
+            }
         }
         
-        FlushV32KbdPendingKey();
+        // anything else takes the place of the key: a character that the
+        // font has (nothing, if it has none)
+        DiscardV32KbdPendingKey();
+        V32KbdKeyHadText = true;
+        
+        for( int i = 0; i < Count; i++ )
+          QueueV32KbdCharacter( Characters[ i ] );
+        
+        return;
     }
     
-    // text from retriggers is not reported, as their keys aren't
-    if( V32KbdKeyRepeated )
+    // text from retriggers and shortcuts is not reported, as their keys aren't
+    if( V32KbdKeyRepeated || V32KbdIgnoreText )
       return;
     
+    // more text after a key press whose key was replaced is part of it
+    // (a dead key that did not combine types the accent and then the
+    // key). Any other text comes from no key (an input method, say), and
+    // ASCII characters are not reported from it: keys already did
     for( int i = 0; i < Count; i++ )
-      QueueV32KbdCharacter( Extended[ i ] );
+      if( V32KbdKeyHadText || Characters[ i ] >= 128 || Characters[ i ] < 32 )
+        QueueV32KbdCharacter( Characters[ i ] );
 }
 
 
