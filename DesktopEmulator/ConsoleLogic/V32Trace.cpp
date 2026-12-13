@@ -1863,15 +1863,15 @@ namespace V32
                 int32_t j = i;
                 while( j + 1 < PerfFrames && (Frames[ CartFrame0 + j + 1 ].Flags & FrameOverran) ) j++;
 
-                if( RunCount < 20 )
-                  Runs += Format( " %d-%d", i, j );
+                // V32TRACE 2.4: every run (consumers map cart frames to guest frames with it)
+                Runs += Format( " %d-%d", i, j );
 
                 RunCount++;
                 i = j;
             }
 
             if( RunCount > 0 )
-              Out += Format( "dropped frame runs (%d):%s%s\n", RunCount, Runs.c_str(), RunCount > 20? " ..." : "" );
+              Out += Format( "dropped frame runs (%d):%s\n", RunCount, Runs.c_str() );
 
             // the most expensive frames
             vector< int32_t > Worst;
