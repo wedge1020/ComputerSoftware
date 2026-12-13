@@ -58,14 +58,26 @@ namespace V32
     // =============================================================================
 
 
+    // spec 2.4: no length limit (the dropped frame runs line can be far longer than 4096 characters)
     static string Format( const char* Pattern, ... )
     {
         char Buffer[ 4096 ];
         va_list Arguments;
         va_start( Arguments, Pattern );
-        vsnprintf( Buffer, sizeof(Buffer), Pattern, Arguments );
+        int Length = vsnprintf( Buffer, sizeof(Buffer), Pattern, Arguments );
         va_end( Arguments );
-        return string( Buffer );
+
+        if( Length < 0 )
+          return "";
+
+        if( (size_t)Length < sizeof(Buffer) )
+          return string( Buffer );
+
+        vector< char > Long( (size_t)Length + 1 );
+        va_start( Arguments, Pattern );
+        vsnprintf( Long.data(), Long.size(), Pattern, Arguments );
+        va_end( Arguments );
+        return string( Long.data(), (size_t)Length );
     }
 
     // -----------------------------------------------------------------------------
@@ -1525,8 +1537,11 @@ namespace V32
     // spec 2.3: the gamepad 1 history of cart frames 0..CartFrames-1 as a script keyed by the guest clock sampled at the end of each
     // cart frame: BUTTON[+BUTTON]@FROM-TO,... with the clock of the first and of the last frame the button was held.  Runs of one
     // button are cut where the clock goes backwards (the segments are written in order, each reset noted in Resets) and merged when they
-    // overlap or touch in clock values (the guest cannot tell them apart).  Only frames that have ended count
-    string V32Trace::BuildInputClock( int32_t CartFrames, string& Resets ) const
+    // overlap or touch in clock values (the guest cannot tell them apart).  Only frames that have ended count.
+    // spec 2.5 (Reads): V32_INPUT_READS, the guest frames whose pad read fell inside a run when the inputclock word names the guest frame
+    // of the latest pad read: FROM is the clock at the end of the cart frame before the run plus 1 (at the first frame of a segment, the
+    // clock of that frame), TO the clock of the last frame; a run with FROM > TO had no read while the button was held and is left out
+    string V32Trace::BuildInputClock( int32_t CartFrames, string& Resets, bool Reads ) const
     {
         struct ClockRun { int32_t Segment; uint32_t From, To; int Button; };
         vector< ClockRun > Runs;
@@ -1562,8 +1577,19 @@ namespace V32
                 {
                     uint32_t A = Frames[ CartFrame0 + Start ].Clock;
                     uint32_t B = Frames[ CartFrame0 + Frame - 1 ].Clock;
+                    uint64_t A64 = A;
 
-                    if( Last >= 0 && Runs[ Last ].Segment == Segment && (uint64_t)A <= (uint64_t)Runs[ Last ].To + 1 )
+                    if( Reads && Start > 0 && !ClockResetAt( Start ) )
+                    {
+                        A64 = (uint64_t)Frames[ CartFrame0 + Start - 1 ].Clock + 1;
+                        A = (uint32_t)A64;
+                    }
+
+                    if( Reads && A64 > (uint64_t)B )
+                    {
+                        // no pad read while it was held
+                    }
+                    else if( Last >= 0 && Runs[ Last ].Segment == Segment && (uint64_t)A <= (uint64_t)Runs[ Last ].To + 1 )
                     {
                         if( B > Runs[ Last ].To )
                           Runs[ Last ].To = B;
@@ -1812,6 +1838,14 @@ namespace V32
             Out += "# inputclock: for a profiler that runs in guest frames (the console drops frames, the guest does not); add the guest's input delay.\n";
             Out += Resets;
             Out += "V32_INPUT_CLOCK=" + ClockScript + "\n";
+
+            // spec 2.5: the guest frames whose pad read fell while each button was held
+            string ReadsResets;
+            string ReadsScript = BuildInputClock( CartFrames, ReadsResets, true );
+
+            Out += Format( "# inputclock reads: the guest frames whose pad read fell while each button was held, if %X is the guest frame of the latest pad read (spec 2.5).\n",
+                           (unsigned)ClockAddress );
+            Out += "V32_INPUT_READS=" + ReadsScript + "\n";
         }
 
         // performance
@@ -1863,8 +1897,7 @@ namespace V32
                 int32_t j = i;
                 while( j + 1 < PerfFrames && (Frames[ CartFrame0 + j + 1 ].Flags & FrameOverran) ) j++;
 
-                // V32TRACE 2.4: every run (consumers map cart frames to guest frames with it)
-                Runs += Format( " %d-%d", i, j );
+                Runs += Format( " %d-%d", i, j );         // spec 2.4: every run, so the guest frames can be rebuilt
 
                 RunCount++;
                 i = j;

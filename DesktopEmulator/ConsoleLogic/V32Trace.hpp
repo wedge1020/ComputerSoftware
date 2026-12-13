@@ -327,7 +327,7 @@ namespace V32
                                 int32_t FirstFrame, int32_t LastFrame, int TopCount ) const;
             std::string BuildInputScript( int32_t& CartFrames ) const;
             std::string BuildInputRange( int32_t From, int32_t To ) const;
-            std::string BuildInputClock( int32_t CartFrames, std::string& Resets ) const;
+            std::string BuildInputClock( int32_t CartFrames, std::string& Resets, bool Reads = false ) const;     // Reads: spec 2.5 V32_INPUT_READS
             bool ClockOf( int32_t CartFrame, uint32_t& Value ) const;
             std::string ClockText( int32_t CartFrame ) const;
             bool ClockResetAt( int32_t CartFrame ) const;
