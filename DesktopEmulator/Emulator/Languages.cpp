@@ -249,6 +249,7 @@ string LanguageSpanish[] =
     "Ranura ",
     "Grabar traza de perfil  (F7)",
     "A\u00F1adir marca a la traza  (F8)",
+    "Reiniciar cartucho tras una trampa",
     "Salir  (Ctrl+Q)",
     "Ning\u00FAn cartucho cargado",
     "(Ranura de cartucho bloqueada)",

@@ -507,18 +507,21 @@ int main( int NumberOfArguments, char* Arguments[] )
                 // execute frames as needed
                 PendingFrames += TimeStep * 60.0;
                 if( PendingFrames < 0.9 ) continue;
-                
                 int FramesInBurst = 0;
+                auto FrameStart = std::chrono::steady_clock::now();
                 
                 while( PendingFrames >= 0.9 )
                 {
-                    // run another frame (the trace recorder, when on, notes how long it took)
-                    auto FrameStart = std::chrono::steady_clock::now();
+                    // run another frame
                     Emulator.RunNextFrame();
-                    auto FrameUs = std::chrono::duration_cast< std::chrono::microseconds >( std::chrono::steady_clock::now() - FrameStart ).count();
+                    PendingFrames -= 1;
+                    
+                    // the trace recorder, when on, notes how long the frame took
+                    auto FrameEnd = std::chrono::steady_clock::now();
+                    auto FrameUs = std::chrono::duration_cast< std::chrono::microseconds >( FrameEnd - FrameStart ).count();
                     Console.Trace.HostFrame( (uint32_t)FrameUs, FramesInBurst > 0 );
                     FramesInBurst++;
-                    PendingFrames -= 1;
+                    FrameStart = FrameEnd;
                 }
             }
             
