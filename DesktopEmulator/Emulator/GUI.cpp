@@ -1451,7 +1451,7 @@ void ProcessMenuGamepads()
             if( ImGui::MenuItem( V32KBD_PROFILE_NAME, nullptr, OptionSelected, !DisableV32Kbd ) )
             {
                 Gamepads.MappedGamepads[ Gamepad ].Type = DeviceTypes::V32Kbd;
-                Gamepads.AssignInputDevices();
+                Gamepads.AssignAllInputDevices();
             }
             
             if( DisableV32Kbd )
@@ -1468,7 +1468,7 @@ void ProcessMenuGamepads()
             if( ImGui::MenuItem( V32MOUSE_PROFILE_NAME, nullptr, OptionSelected, !DisableV32Mouse ) )
             {
                 Gamepads.MappedGamepads[ Gamepad ].Type = DeviceTypes::V32Mouse;
-                Gamepads.AssignInputDevices();
+                Gamepads.AssignAllInputDevices();
             }
             
             if( DisableV32Mouse )
